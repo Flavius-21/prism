@@ -1,0 +1,26 @@
+# Virtual environments & Python cache
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# All runtime & personal privacy data (DB, snapshots, audio, browser profiles, logs)
+data/
+
+# Local secrets & environment files
+.env
+.env.*
+*.local.yaml
+
+# Model weights (kept externally under PMA_MODELS_DIR)
+*.pt
+*.onnx
+*.bin
+*.gguf
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

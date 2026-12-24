@@ -1,0 +1,47 @@
+# Agent 核心
+langgraph>=0.2
+langchain-core>=0.3
+langchain-ollama>=0.2
+langchain-openai>=0.3
+pyyaml>=6.0
+
+# Web 界面（视觉模块的 POI 界面）
+fastapi>=0.115
+uvicorn>=0.30
+
+# 视觉
+opencv-python>=4.9,<5  # 钉在 4.x：5.0 是新大版本，insightface/ultralytics 按 4.x 测的
+numpy>=1.26
+insightface>=2.0       # 2.0 才是纯 Python wheel；0.7 在 Windows 上要现场编译 C++ 扩展
+onnxruntime>=1.17      # 不要用 onnxruntime-gpu：会拉几 GB CUDA 运行时，
+                       # 且默认抢显存，与「显存全留给 LLM」冲突。
+                       # 人脸识别跑 CPU，见 config/default.yaml 的 vision.device
+ultralytics>=8.2       # YOLOv8（会拖进 torch；Windows 上 PyPI 默认是 CPU 版，约 118MB）
+
+# 音频
+pyaudio>=0.2.14         # 麦克风录音
+faster-whisper>=1.0     # 语音转文字
+                        # 声纹与 VAD 走 onnxruntime（上面视觉那节已装）
+                        # 音频**不需要**新装 torch —— silero 的 pip 包会硬拖
+                        # torchaudio，我们只用它 2.2MB 的 .onnx，不走那个包
+
+# 音频 · 仅测试用（装不上不影响运行，见 scripts/check_audio_env.py 的
+# OPTIONAL_PACKAGES —— 它只打印状态、不参与判定）
+kaldi-native-fbank>=1.21  # test_fbank.py 的对拍参照物：Kaldi 本人的 fbank
+                          # 实现（1.22.3 有 cp313-win_amd64 轮子，308KB，
+                          # 不拖 torch）。运行时不用它 —— src/audio/fbank.py
+                          # 是自己写的，好让每个常数都写清出处
+
+# 通知
+plyer>=2.1              # 桌面通知
+
+# ─── 环境变量（必须用 setx 设成用户级，否则缓存会落 C 盘）───
+#   PIP_CACHE_DIR     D:\ai-models\pip-cache
+#   HF_HOME           D:\ai-models\huggingface
+#   TORCH_HOME        D:\ai-models\torch
+#   YOLO_CONFIG_DIR   D:\ai-models\ultralytics
+#   INSIGHTFACE_HOME  D:\ai-models\insightface   ← 注意：insightface 2.0 实际不读这个变量，
+#                                                    必须显式传 root=，见 src/paths.py
+#   MPLCONFIGDIR      D:\ai-models\matplotlib    ← ultralytics 依赖 matplotlib，
+#                                                    它一被 import 就往 %USERPROFILE%\.matplotlib
+#                                                    写字体缓存，不设就落 C 盘

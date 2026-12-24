@@ -1,0 +1,356 @@
+# Personal Machine Agent 配置文件
+
+llm:
+  # 当前使用的配置档。启动后也可在对话中敲 /llm <名称> 实时切换，无需重启。
+  # 可选值 = 下面 profiles 里的键名：ollama / deepseek / qwen_api / custom
+  provider: ollama
+
+  profiles:
+    # ─── 本地模型（默认，不联网、不花钱、隐私不出本机）───
+    ollama:
+      provider: ollama
+      model: qwen3.5:9b            # 6.6GB，多模态+原生工具调用。换 4b 更快、27b 更大但显存不够
+      base_url: http://127.0.0.1:11434
+      temperature: 0.1
+      # 上下文窗口。显式指定，避免受 Ollama 应用设置影响：
+      # 若被设成 256K，KV cache 会撑爆 11.9GB 显存并把约 7GB 挤到内存，
+      # GPU 利用率跌到 7%，简单对话都可能跑几分钟。
+      # 实测（11.9GB 显存）：16K=6.0GB / 32K=6.6GB / 64K=7.6GB，均零溢出，
+      # 速度都在 79 tok/s 左右几乎无差。取 32K 兼顾余量与未来视觉输入的 token 开销。
+      num_ctx: 32768
+
+    # ─── 云端 API（需要 API Key，默认不启用）───
+    deepseek:
+      provider: openai_compatible
+      base_url: https://api.deepseek.com
+      model: deepseek-chat
+      api_key: ${DEEPSEEK_API_KEY}
+      temperature: 0.1
+
+    qwen_api:
+      provider: openai_compatible
+      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+      model: qwen-plus
+      api_key: ${QWEN_API_KEY}
+      temperature: 0.1
+
+    # ─── 任意 OpenAI 兼容接口（自填，接新服务商只改这 4 行）───
+    custom:
+      provider: openai_compatible
+      base_url: https://your-endpoint/v1
+      model: your-model-name
+      api_key: ${CUSTOM_API_KEY}
+      temperature: 0.1
+
+agent:
+  # 对话上下文滑动窗口：只保留最近多少轮。
+  # 为什么需要：实测往 32K 上下文里塞 91K 字符，模型会静默截断、丢信息却
+  # 不报错。与其让它无声地丢，不如我们主动按轮次裁。
+  # 注意是按「轮」裁不是按「条」裁，从工具调用中间切断会让模型直接报错。
+  history_turns: 20
+
+sensors:
+  camera:
+    enabled: true
+    default_index: 0  # 摄像头设备索引
+    # 采集分辨率。720p 是为了让实时影像在版面里当主角（4:3 填不满宽屏），
+    # 附带好处是远处人脸像素更多、识别更准。摄像头不支持时自动回落 640x480。
+    resolution: [1280, 720]
+    # 采集帧率。推理是另算的，见下面 vision.detect_interval_ms。
+    # 30 是实测值（scripts/diag_camera_fps.py：720p 稳定 29.5fps），
+    # 不是拍脑袋 —— 原来写 15 是软件循环自己限的速，摄像头本来就能给 30。
+    # 调高不会增加推理负担：推理仍按 detect_interval_ms 走，这一项只影响
+    # 画面的流畅度，以及 JPEG 编码的 CPU 占用（每帧预算从 66ms 缩到 33ms）。
+    fps: 30
+  microphone:
+    enabled: true
+    # 以下两项**实际不可调**，列在这里是为了让"为什么不能改"有地方写：
+    #   sample_rate —— silero 只认 8k/16k、声纹模型都是 16k、Whisper 内部也
+    #                  重采样到 16k。改 44100 会让 silero 直接报错
+    #   chunk       —— 32ms 的**新采样点**。512 是设备帧长；silero 要的模型
+    #                  输入是 576 = 这个 512 + 64 上下文，那 64 个由
+    #                  src/audio/vad.py 补。改了不会报错，只会让 VAD 静默失效
+    sample_rate: 16000
+    chunk: 512
+    # null = 系统默认输入。**这台机器的默认端点有可能是「立体声混音」**
+    # （一个录扬声器输出的环回设备，不是麦克风）—— 跑
+    # scripts/check_audio_env.py 第 4 节会把它标出来
+    device_index: null
+    # 每个租约队列的深度（chunk 数），100 × 32ms ≈ 3.2 秒。
+    # 满了丢最旧 + 计数，绝不阻塞 —— 消费者卡住不能把麦克风也卡住
+    input_buffer_chunks: 100
+
+# ─── 视觉模块 ───
+vision:
+  enabled: false           # 首次运行的默认值，之后以 data/modules.json 为准
+  detect_interval_ms: 200  # 推理间隔。摄像头 15fps，但没必要每帧都推理 ——
+                           # 这是「采集够快、CPU 不被吃满」的关键旋钮
+  # ★ 这里原来有一个 `device: cpu` 键，**没有任何代码读它**（2026-09-14
+  #   Phase 7 扫出来的，见 scripts/test_config.py 第 3 节）—— 留着等于告诉
+  #   用户"这个能改"，而改成 cuda 不会有任何反应，显存一分都不会多占。
+  #   引擎的 device 是**构造参数里硬编码的 `"cpu"`**（pose.py / objects.py /
+  #   face_engine 三处），理由没变：显存要全留给 qwen3.5:9b。
+  #   真要上 GPU，改那三处，不要再在这里加一个没人读的键。
+  threads: 2               # onnxruntime 的 intra_op 线程数。给 2 是为了
+                           # 别把 CPU 吃满、拖垮 Ollama 的出字速度
+  model: buffalo_s         # buffalo_s=122MB，CPU 上比 buffalo_l 快约 4 倍。
+                           # 换模型必须重新录入所有人脸 —— 不同模型的
+                           # embedding 完全不可比，存着模型名就是为了挡住这件事
+  det_size: [320, 320]     # 检测输入尺寸。对「摄像头 + 人在附近」够用，
+                           # 640x640 是过量
+  match_threshold: 0.45    # 相似度 >= 此值算认识
+  fuzzy_threshold: 0.30    # 0.30~0.45 之间是模糊带：按未知处理，但把最接近的
+                           # 候选记进 extra。危险的错误是「误接受」——把陌生人
+                           # 静默记成家人；误拒绝只是显示陌生人，可见可恢复
+  confirm_frames: 3        # 连续几帧同名才算「在场」。没有迟滞的话，
+                           # 到访日志会被 5fps 的记录刷满
+  leave_seconds: 12        # 多久没看到才确认「离开」
+  unknown_cooldown_seconds: 300   # 陌生人的时间冷却
+  unknown_match_threshold: 0.30   # 陌生人聚类阈值，用于区分「同时来的两个陌生人」
+  # ── 运动检测（没有脸的"有人动过"那一档）──
+  # ★ 2026-09-14 Phase 7 补进来的：这两个键在 `vision.DEFAULTS` 里一直有、
+  #   代码也一直在读（`_detect_motion`），**但 YAML 里从来没写过** ⇒
+  #   用户改不了（改了也没地方改），而默认值对不对也没人看得见。
+  #   它们的值是 **Phase 5 之前的手定先验**，不是量出来的。
+  motion_seconds: 5        # 连续多少秒「有运动但没脸」才记一条事件。
+                           # 实际是按推理间隔折算成帧数的（见 _detect_motion）
+  motion_threshold: 25     # 帧差的二值化阈值（cv2.threshold）。调高 = 更迟钝
+  # ── 照片录入（独立「人物档案录入程序」用，不是 agent 这边的）──
+  # 多张照片彼此的两两余弦下限（`pairwise_consistency`，取最小值）。达不到
+  # 就不入库 —— 理由与 hearing.enroll_consistency 一字不差：存一份自己跟
+  # 自己对不上的特征，只会在以后每次识别时安静地认错人。
+  #
+  # ★ **故意比声纹的 0.60 低**。人脸与说话人的类间分离度不一样，这一点本文件
+  #   自己就写着（所以 unknown_match_threshold 是声纹 0.50 / 人脸 0.30）。
+  #   照声纹抄 0.60 会把「同一个人正常的不同照片」判成不是一个人，
+  #   而那正是这条路最常见的输入。取 0.45 = 与 match_threshold 同值：
+  #   几张照片要是互相只有 0.40，它们的均值连这几张里最好的那张都代表不了。
+  #
+  # ⚠️ **占位符，与 voice_match_threshold 同一性质**：真值只能实测
+  #   （同一个人的 3 张不同角度照片 vs 两个不同的人的照片，看两群分不分得开）。
+  #   标定之前不要把它当定值用。
+  #
+  # ⚠️ 这一项**只被 src/vision/face_flow.py 读**。agent 自己的现场采集
+  #   （modules/vision.py 的 enroll_person）不查它 —— 那边是连拍多张取平均，
+  #   从来没算过一致性。别以为改了这里会影响摄像头那条路。
+  enroll_consistency: 0.45
+
+# ─── 听觉模块 ───
+# 流水线：VAD → 声纹确认 → Whisper 转写 → 唤醒词匹配
+# 声纹必须在唤醒词**之前**（用户拍板：别人说唤醒词无效）。
+# 本段里带 ★ 的键是**实测出来的**，改之前先看它指的实测记录。
+hearing:
+  enabled: false           # 首次运行的默认值，之后以 data/modules.json 为准
+  # ── 切段 ──（每个数的理由见 src/audio/segmenter.py 的文件头）
+  vad_threshold: 0.5       # silero 概率 >= 此值算"这一帧是人声"。
+                           # 实测余量：纯静音最大 0.0089，真语音均值 0.77 —— 很宽
+  start_hits: 3            # 连续几帧才起段（3 × 32ms = 96ms）。单帧就切，一声咳嗽是一段
+  end_silence_ms: 700      # **最敏感的一项**：太小 → 唤醒词被切成两段，静默失效
+  pre_roll_ms: 300         # 段起点往前回退多少。**没有它会吃掉第一个字** ——
+                           # VAD 要 96ms 才确认，那时字已经说了一半
+  min_segment_ms: 350      # ★ 按**净语音**算，不是段长。按段长算的话这条闸门
+                           # **永远不可能触发**（任何段的段长都 ≥ 796ms），
+                           # 见 src/audio/segmenter.py 文件头的推导
+  max_segment_seconds: 15  # 硬上限。没有它，电视/空调这类持续音源让段长无上限
+  min_asr_segment_ms: 350  # 短于此**只做声纹、不送 Whisper**（Whisper 在 0.3 秒
+                           # 碎片上会凭空编出整句话）。同样按**净语音**算 ——
+                           # 这也是个延迟闸门：静音是 Whisper 的最坏情况
+                           # （实测 1 秒纯静音要 2.54s，RTF 2.5；真语音只有 0.05）
+                           #
+                           # ★ 2026-09-14 从 500 降到 350，**只有一个原因**：
+                           #   唤醒词改成了「你好」。两个字只有 0.4-0.6 秒净语音，
+                           #   500 会把最常见的触发形式（光说"你好"再停一下）
+                           #   整段丢掉 —— 而且**丢在转写之前**，日志里连一行文字
+                           #   都不会有，症状就是"它有时候听不见我"。
+                           # ★ 它现在与 segmenter 的 `min_segment_ms`(350) **相等**，
+                           #   也就是说这条闸门被切段器那一层完全覆盖了。
+                           #   这是**有意的**，不是忘了改：短唤醒词场景下，
+                           #   任何被切出来的段都必须被转写，没有中间地带。
+                           #   真正在挡"太短"的是切段器，那才是它该在的地方
+                           #   （它看得到 VAD 的原始概率，这条只看到一个结论）。
+  wake_join_ms: 900        # 相邻两段隔得比这近时可拼起来再匹配一次（治切段切坏唤醒词）
+  # ── 声纹 ──
+  # onnx 文件名（相对 D:/ai-models/voiceprint/）。**空 = 未选型 = 拒绝启动**
+  # （绝不降级成"谁都能唤醒"，那等于把用户"别人说唤醒词无效"的决定静默废掉）
+  #
+  # ★ 2026-09-13 选定了带 preprocessor_config.json 的那份。两份是同一份权重
+  #   （同一个输入喂进去余弦恰好 1.000000，逐位相同），选它的理由是
+  #   **规格有据可查**：80 维 fbank / hamming 窗 / min_num_frames=9 / CMN 全写明了，
+  #   而官方那份只有训练期的 config.yaml，没有任何推理前端的定义。
+  voiceprint_model: "wespeaker-resnet34-waveform.onnx"
+  voiceprint_threads: 1    # 与 vision.threads 同理：别把 CPU 吃满拖垮 Ollama
+  voice_match_threshold: 0.50   # ⚠️ **仍然是手调的，不是标定出来的**：说话人余弦分数随
+                                # 麦克风/距离/嗓门漂移很大，论文里的 0.4/0.6 抄过来大概率是
+                                # 错的。定阈值的唯一办法是 scripts/diag_voiceprint.py
+                                #
+                                # ★ 2026-09-14 从 0.55 挪到 0.50。**理由不是量出来的，
+                                #   是用户报的观感**："它更多的时候识别我的身份是模糊的"。
+                                #   这一条要一直挂着 —— `hearing.py` 的
+                                #   `_threshold_placeholder_note()` 现在按"有没有标定依据"
+                                #   判，不按"值等于多少"判（后者会让改了值就闭嘴，
+                                #   而那正是这一轮要做的事）。
+                                #
+                                # ★ 为什么不直接降到你想要的 0.45：真正生效的那道门槛
+                                #   是下面 `voice_fuzzy_threshold`（模糊带也会接通回答），
+                                #   而短段分数会**虚高**（`min_verify_seconds` 这一轮降了）。
+                                #   两层一起松的话，替陌生人留的余量就没了。
+  voice_fuzzy_threshold: 0.45   # 模糊带下沿：按未知处理，但把 closest + score 记进 extra
+                                #
+                                # ★★ 2026-09-14 从 0.40 **抬到** 0.45，方向反直觉，
+                                #   但它才是"认出我"那道**真正生效的门槛**。
+                                #   理由：判成 fuzzy 的段现在**也会接通对话**
+                                #   （用户的抱怨是"更多时候是模糊的" + "它也不回答我"，
+                                #   两句话合起来就是一个具体形状：fuzzy → 不接通 → 没声）。
+                                #   于是生效门槛 = 这个值，`voice_match_threshold`
+                                #   只负责在记忆里区分"确认是他"和"像他但没确认"。
+                                #   抬到 0.45 而不是留着 0.40：给上面那个虚高留余量。
+  voice_margin: 0.08       # top1 必须比 top2 高出这么多，否则算"分不清"。
+                           # **声纹的绝对值会漂，相对差距不会** —— 这是唯一一个
+                           # 不需要先测阈值就能用的判据
+  min_verify_seconds: 0.40 # ★ 按**净语音**算。短段分数会虚高（帧少 → 向量更靠近均值
+                           # → 余弦更高）。也不能太大：「你好机器」只有 0.8-1.0 秒
+                           #
+                           # ★ 2026-09-14 从 0.6 降到 0.40。和上面那条同一个原因：
+                           #   唤醒词只剩「你好」两个字，约 0.4-0.6 秒。0.6 会让
+                           #   它**大多数时候连身份都不判**（`no_identity` 直接返回，
+                           #   不写事件、不出声），而那正是"喊它它不理我"。
+                           # ★ 代价就写在上面那行：短段分数虚高。所以
+                           #   `voice_fuzzy_threshold` 这一轮是**往上抬**的 —— 见那里。
+  enroll_takes: 3          # 必须 >1：单遍受嗓子/距离/姿态影响极大，
+                           # 而声纹没有"换一张脸"那种重试机会
+  enroll_min_seconds: 1.5  # 每遍的**净语音**下限。太短 → 帧少 → 向量更靠近
+                           # 均值 → 余弦虚高，录进去的是个"谁都不像"的点
+  enroll_min_ratio: 0.6    # 每遍的语音占比下限。占比低说明静音多，
+                           # 而静音正是把所有人的嵌入拉向同一个点的东西（见
+                           # memory: voiceprint-needs-speech-only-audio）
+  enroll_max_retry: 3      # 同一遍连续几次采不到就作废整组 —— 不能无限重试，
+                           # 用户会以为是程序卡了
+  enroll_consistency: 0.60 # 三遍两两相似度下限，达不到就让用户重录。
+                           # **达不到就不入库** —— 存一份自己跟自己对不上的声纹，
+                           # 只会在以后每次唤醒时安静地把用户拒掉
+  unknown_match_threshold: 0.50   # 比人脸的 0.30 高：说话人余弦的类间分离度比人脸好
+  unknown_cooldown_seconds: 120
+  wake_cooldown_seconds: 5.0
+  # ── 转写 ──
+  asr_model: base          # tiny/base/small，由 diag_asr_quality.py 定
+  asr_device: cpu          # 显存全留给 qwen3.5:9b。改 cuda 会**静默**抢显存
+  asr_compute_type: int8   # 实测 int8 全面快于 float32（3.7 秒语音 0.52s vs 1.43s）
+  asr_threads: 2           # 别把 CPU 吃满、拖垮 Ollama 出字。实测 4 线程只快约 20%
+  asr_language: zh         # 显式指定，不做语言检测（省一整遍）
+  asr_beam_size: 1         # 贪心解码。唤醒词匹配靠"有没有那几个音"，不是字面精确
+  asr_condition_on_previous: false
+  # ★ 两遍转写的两条提示，各自不可替代。
+  #   pass1 的「普通话」提示用于**强制简体** —— 不加提示时 Whisper 输出繁体，
+  #   而「机器」的繁体是「機器」，唤醒词会**匹配不上**（实测 12/12 → 9/12）。
+  #   pass2 的唤醒词提示用于**偏置解码器**去认那个短词，但它只能当第二遍：
+  #   长句里加它，模型会把唤醒词当成"已说过的上文"整个丢掉
+  #   （「你好机器，帮我看看今天天气」→「帮我看看今天天气。」）
+  asr_prompt_pass1: "以下是普通话的句子。"
+  # ★ pass2 的提示词**现取当前唤醒词**（`hearing.py` 里那句 prompt2=…），
+  #   下面这一份只是"唤醒词还没配"时的兜底。理由：它是 `wake_words` 的
+  #   第二个副本，而副本会过期 —— `/voice wake 你好电脑` 之后它还是"你好机器"，
+  #   表现是**一直偏置解码器去认旧词**，不报错，只是新唤醒词的第二遍
+  #   召回悄悄掉回 3/12。
+  asr_prompt_pass2: "你好。"
+  # 幻觉过滤。★ 注意：**这两个都挡不住"唤醒词被认成音近字"那种失败** ——
+  # 实测认错的转写 no_speech_prob 只有 0.03-0.08、avg_logprob 比认对的还高。
+  # 它们挡的是"在纯噪声/音乐上凭空编出整句话"，不是"听错了字"。
+  # 另：no_speech_prob 在**每个 segment** 上，不在 TranscriptionInfo 上。
+  asr_no_speech_prob_max: 0.6
+  asr_avg_logprob_min: -1.0
+  # ── 唤醒词 ──
+  wake_words: ["你好"]      # 匹配用的**规范形**（无标点无空格），标点由 normalize() 去掉。
+                           # **只能从这里或 /voice wake 改，不能由 LLM 改** ——
+                           # "改唤醒词"正是项目硬原则禁止的语义归类
+                           #
+                           # ★★ 2026-09-14 从「你好机器」改成「你好」。用户拍板要的。
+                           #   两个代价，都写在这里，因为它们都会在运行时表现出来：
+                           #
+                           #   1. **它只有两个字**（约 0.4-0.6 秒净语音），而这套流水线
+                           #      在唤醒匹配**之前**有两道按净语音秒数卡的闸门。
+                           #      为了让它过得去，这一轮同时降了
+                           #      `min_asr_segment_ms`(500→350) 和
+                           #      `min_verify_seconds`(0.6→0.40)，而后者会**让短段
+                           #      的分数虚高** —— 那正是 `voice_fuzzy_threshold`
+                           #      被往上抬到 0.45 的原因。三处是一件事，别单独动。
+                           #
+                           #   2. **它是最常见的汉语招呼语**。`wake.miss_hint()` 的
+                           #      判据是「含『你好』或含『机器』但没命中」—— 唤醒词
+                           #      变成「你好」之后，**含『你好』就是命中**，所以
+                           #      `wake_near_miss` 这个计数器基本停止增长。这是必然的，
+                           #      不是坏了：它数的是"像是想叫我但没叫对"，而"你好"
+                           #      已经没有"叫不对"这一说了。
+                           #      ★ 副作用里有一条要盯：agent 自己的回答里出现
+                           #      「你好」是常态，而它的声音会被自己的麦克风听见 ——
+                           #      回声自激从"理论上可能"变成"必然"。防它的那道闸门
+                           #      在 `src/audio/speaker.py`（`speaking_until`），
+                           #      **不靠声纹兜底**。
+  dispatch_to_agent: true  # ★ 2026-09-14 接通了。上一轮那行注释写的是
+                           # 「本轮恒为 false。留着是为了下一轮改一行就接上」——
+                           # 这就是那一行。真接的地方在 `hearing._dispatch_to_agent`，
+                           # 它**不在 hearing-infer 线程上跑**（那会把 Ollama 占满几秒，
+                           # 期间没有任何段能被处理），而是丢给一条独立的工作线程。
+  voice_reply: true        # 回答要不要**念出来**。false = 只在网页边栏和终端里出文字。
+                           # 网页听力面板上那个复选框改的就是它，改完立即生效
+                           # （不用重启模块），存的不是这里 —— 见 src/paths.py 的
+                           # HEARING_PREFS：这里是"首次运行的默认值"，
+                           # 用户实际选了什么在 data/hearing.json 里。
+                           # **这是"默认值 vs 用户当前选择"的分工**，
+                           # 和 modules.json 与 web.enabled 的关系一模一样。
+  # ── 落盘 ──
+  save_clips: false        # 默认关：一个 3 秒段 96KB，一天能写几百 MB，且写入抢 I/O
+  save_clips_max: 200
+
+speaker:
+  # ── 输出侧（让它出声）──
+  # ★ 这个节**故意不放进 hearing**。hearing 那张默认表由 test_hearing_module.py
+  #   的 AST 锁看着（表里的键必须有人读，而它只解析 src/modules/hearing.py），
+  #   把输出侧的键塞进去会让那条断言当场红 —— 而且为了让它绿就得让输出侧的
+  #   配置穿过输入侧模块，方向是错的。
+  voice: ""                # Piper 模型文件名。空 = 内置默认（zh_CN-huayan-medium）——
+                           # Piper 的**中文只有一个声音**（女声 huayan），
+                           # 所以这个键现在是给"以后换模型"留的口子，不是日常要调的。
+                           # ⚠️ 它与 SAPI 回落那条路的声音名**不是一回事**：
+                           # 模型缺失时回落用的是 _speak.ps1 自己的默认音色。
+  rate: 0                  # 0 是常速。正数更快、负数更慢，范围 -10..10
+                           # （和 SAPI 的 -Rate 同一个刻度；Piper 那边会换算成
+                           # length_scale —— 两个刻度的方向是反的，别直接照搬）
+  paragraph_break_ms: 500  # ★ 段落之间停多久。这一行是用户说的「声音僵硬」的
+                           # **另一半来源**：回复里的段落、列表项原来被压平成一个
+                           # 空格连成一串。500ms 是一个"听得出来、但不拖沓"的量级；
+                           # 觉得慢就调到 300，觉得还是赶就调到 800。
+                           # 只有**空行**算段落边界（连续的非空行仍是一个空格）——
+                           # 详见 src/audio/speaker.py 的 speech_text()。
+
+web:
+  enabled: false           # 首次运行的默认值，之后以 data/modules.json 为准
+  host: 127.0.0.1          # 绝不改成 0.0.0.0 —— 这是用户房间的摄像头画面
+  port: 8765
+
+tools:
+  face_detect:
+    enabled: true
+    model: yolov8n
+  face_identify:
+    enabled: true
+    backend: insightface
+  speech_to_text:
+    enabled: true
+    model: base  # tiny / base / small
+    device: cpu  # 原来硬编码 device="cuda"。本项目的前提是「显存全留给
+                 # qwen3.5:9b」，而抢显存不会报错、只会让 LLM 变慢。
+                 # 真要改 cuda，先确认显存还有富余
+  motion_detect:
+    enabled: true
+    threshold: 25  # 运动检测阈值
+
+memory:
+  events_db: data/events.db
+  faces_db: data/faces
+  vector_db: data/vectordb
+
+notification:
+  desktop: true
+  # telegram:
+  #   token: ${TELEGRAM_BOT_TOKEN}
+  #   chat_id: ${TELEGRAM_CHAT_ID}
